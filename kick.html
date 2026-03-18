@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kick Head Tracking Overlay</title>
+  <style>
+    :root {
+      --ui-bg: rgba(10, 10, 14, 0.72);
+      --ui-border: rgba(255,255,255,0.12);
+      --ui-text: #f5f7fb;
+      --ui-muted: rgba(245,247,251,0.7);
+      --accent: #63d889;
+      --danger: #ff6464;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      font-family: Arial, Helvetica, sans-serif;
+      color: var(--ui-text);
+    }
+
+    body {
+      position: relative;
+    }
+
+    #video {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    #canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    #ui {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      z-index: 20;
+      width: min(380px, calc(100vw - 32px));
+      padding: 16px;
+      border-radius: 18px;
+      background: var(--ui-bg);
+      border: 1px solid var(--ui-border);
+      backdrop-filter: blur(12px);
+      box-shadow: 0 10px 30px rgba(0,0,0,0.25);
+    }
+
+    #ui h1 {
+      margin: 0 0 10px;
+      font-size: 20px;
+      line-height: 1.2;
+    }
+
+    #ui p {
+      margin: 0 0 10px;
+      font-size: 14px;
+      line-height: 1.45;
+      color: var(--ui-muted);
+    }
+
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
+
+    button {
+      appearance: none;
+      border: 0;
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      color: #08110c;
+      background: var(--accent);
+    }
+
+    button.secondary {
+      background: rgba(255,255,255,0.12);
+      color: var(--ui-text);
+      border: 1px solid rgba(255,255,255,0.12);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 28px;
+      border-radius: 999px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 700;
+      border: 1px solid rgba(255,255,255,0.1);
+      background: rgba(255,255,255,0.08);
+    }
+
+    .pill .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--danger);
+      box-shadow: 0 0 12px var(--danger);
+    }
+
+    .pill.ok .dot {
+      background: var(--accent);
+      box-shadow: 0 0 12px var(--accent);
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: rgba(255,255,255,0.82);
+    }
+
+    .hide-ui #ui {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="canvas"></canvas>
+
+  <div id="ui">
+    <h1>Kick Drop Overlay</h1>
+    <p>
+      Klikni na <strong>Zapnout kameru</strong>, nebo testuj bez kamery přes myš.
+      Klávesa <strong>D</strong> spustí test drop.
+    </p>
+    <div class="row">
+      <button id="startBtn">Zapnout kameru</button>
+      <button id="spawnBtn" class="secondary">Spawn 20</button>
+      <button id="toggleUiBtn" class="secondary">Skrýt UI</button>
+    </div>
+    <div class="row" style="margin-top:12px;">
+      <div id="cameraStatus" class="pill"><span class="dot"></span><span>Kamera vypnutá</span></div>
+      <div id="faceStatus" class="pill"><span class="dot"></span><span>Myš track aktivní</span></div>
+      <div id="wsStatus" class="pill"><span class="dot"></span><span>WS odpojeno</span></div>
+    </div>
+    <p class="mono" style="margin-top:12px;">
+      Test URL:
+      <br>http://localhost:3000/test/25
+    </p>
+  </div>
+
+  <script type="module">
+    import {
+      FaceDetector,
+      FilesetResolver
+    } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const startBtn = document.getElementById('startBtn');
+    const spawnBtn = document.getElementById('spawnBtn');
+    const toggleUiBtn = document.getElementById('toggleUiBtn');
+    const cameraStatus = document.getElementById('cameraStatus');
+    const faceStatus = document.getElementById('faceStatus');
+    const wsStatus = document.getElementById('wsStatus');
+
+    let width = window.innerWidth;
+    let height = window.innerHeight;
+    let detector = null;
+    let debugMouse = true;
+    let cameraReady = false;
+    let animationId = null;
+    let lastDetectTime = 0;
+    let showUi = true;
+
+    let face = {
+      found: true,
+      x: width / 2,
+      y: height / 2,
+      radius: 85,
+      vx: 0,
+      vy: 0
+    };
+
+    const gravity = 0.12;
+    const airFriction = 0.999;
+    const wallBounce = 0.72;
+    const headBounce = 0.9;
+    const maxCans = 120;
+    const cans = [];
+    const particles = [];
+
+    const canImage = new Image();
+    canImage.src = 'kickpint.png';
+
+    function setCanvasSize() {
+      width = window.innerWidth;
+      height = window.innerHeight;
+      canvas.width = width;
+      canvas.height = height;
+    }
+
+    setCanvasSize();
+    window.addEventListener('resize', setCanvasSize);
+
+    function setPill(el, ok, text) {
+      el.classList.toggle('ok', ok);
+      el.innerHTML = `<span class="dot"></span><span>${text}</span>`;
+    }
+
+    function lerp(a, b, t) {
+      return a + (b - a) * t;
+    }
+
+    function clamp(v, min, max) {
+      return Math.min(max, Math.max(min, v));
+    }
+
+    function rand(min, max) {
+      return Math.random() * (max - min) + min;
+    }
+
+    function createParticle(x, y) {
+      return {
+        x,
+        y,
+        vx: rand(-3, 3),
+        vy: rand(-4.5, -1.5),
+        r: rand(2, 6),
+        life: rand(16, 28),
+        maxLife: 28
+      };
+    }
+
+    function spawnParticles(x, y, count = 10) {
+      for (let i = 0; i < count; i++) {
+        particles.push(createParticle(x, y));
+      }
+    }
+
+    function createCan(x = rand(60, width - 60), y = -50) {
+      const scale = rand(0.5, 0.7);
+      const baseSize = 70;
+
+      return {
+        x,
+        y,
+        vx: rand(-0.8, 0.8),
+        vy: rand(0.4, 1.2),
+        rotation: rand(-0.35, 0.35),
+        vr: rand(-0.05, 0.05),
+        wobble: rand(0.01, 0.03),
+        w: baseSize * scale,
+        h: baseSize * scale,
+        hitCooldown: 0
+      };
+    }
+
+    function spawnSausages(count = 20) {
+      const targetX = face.found ? face.x : width / 2;
+      const targetY = face.found ? face.y : height * 0.55;
+
+      const zoneX = width * 0.7;
+      const zoneY = 20;
+      const zoneW = width * 0.1;
+      const zoneH = 20;
+
+      let spawned = 0;
+
+      const intervalId = setInterval(() => {
+        if (spawned >= count) {
+          clearInterval(intervalId);
+          return;
+        }
+
+        if (cans.length >= maxCans) cans.shift();
+
+        const spawnX = zoneX + rand(0, zoneW);
+        const spawnY = zoneY + rand(0, zoneH);
+        const c = createCan(spawnX, spawnY);
+
+        const dx = targetX - c.x;
+        const dy = targetY - c.y;
+        const len = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+        const speed = rand(0.8, 1.4);
+
+        c.vx = (dx / len) * speed + rand(-0.2, 0.2);
+        c.vy = (dy / len) * speed + rand(0.2, 0.6);
+
+        cans.push(c);
+        spawned++;
+      }, 120);
+    }
+
+    window.spawnSausages = spawnSausages;
+    window.testDonate = () => spawnSausages(20);
+
+    async function initDetector() {
+      const vision = await FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+      );
+
+      detector = await FaceDetector.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite'
+        },
+        runningMode: 'VIDEO',
+        minDetectionConfidence: 0.6
+      });
+    }
+
+    async function startCamera() {
+      try {
+        if (!detector) {
+          startBtn.disabled = true;
+          startBtn.textContent = 'Načítám model...';
+          await initDetector();
+        }
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            facingMode: 'user'
+          },
+          audio: false
+        });
+
+        video.srcObject = stream;
+        await video.play();
+
+        cameraReady = true;
+        setPill(cameraStatus, true, 'Kamera aktivní');
+        startBtn.textContent = 'Kamera zapnutá';
+        startBtn.disabled = true;
+
+        if (!animationId) loop();
+      } catch (error) {
+        console.error(error);
+        setPill(cameraStatus, false, 'Kamera selhala');
+        startBtn.textContent = 'Zapnout kameru';
+        startBtn.disabled = false;
+        alert('Nepodařilo se spustit kameru. Otevři stránku přes HTTPS nebo localhost a povol přístup ke kameře.');
+      }
+    }
+
+    async function detectFace() {
+      if (debugMouse) return;
+      if (!cameraReady || !detector || video.readyState < 2) return;
+
+      const now = performance.now();
+      if (now - lastDetectTime < 33) return;
+      lastDetectTime = now;
+
+      const detections = detector.detectForVideo(video, now).detections || [];
+
+      if (!detections.length) {
+        face.found = false;
+        setPill(faceStatus, false, 'Obličej nenalezen');
+        return;
+      }
+
+      const d = detections[0];
+      const box = d.boundingBox;
+
+      const videoX = box.originX + box.width / 2;
+      const videoY = box.originY + box.height / 2;
+
+      const normalizedX = 1 - videoX / video.videoWidth;
+      const normalizedY = videoY / video.videoHeight;
+
+      const targetX = normalizedX * width;
+      const targetY = normalizedY * height;
+      const targetRadius = clamp((box.width / video.videoWidth) * width * 0.33, 45, 180);
+
+      const prevX = face.x;
+      const prevY = face.y;
+
+      face.x = lerp(face.x, targetX, 0.34);
+      face.y = lerp(face.y, targetY, 0.34);
+      face.radius = lerp(face.radius, targetRadius, 0.28);
+      face.vx = face.x - prevX;
+      face.vy = face.y - prevY;
+      face.found = true;
+
+      setPill(faceStatus, true, 'Obličej trackován');
+    }
+
+    function updatePhysics() {
+      for (let i = cans.length - 1; i >= 0; i--) {
+        const c = cans[i];
+        c.vy += gravity;
+        c.vx *= airFriction;
+        c.x += c.vx;
+        c.y += c.vy;
+        c.rotation += c.vr + Math.sin(performance.now() * c.wobble) * 0.01;
+        c.hitCooldown = Math.max(0, c.hitCooldown - 1);
+
+        if (c.x - c.w / 2 < -40) {
+          c.x = -40 + c.w / 2;
+          c.vx *= -wallBounce;
+          c.vr *= 0.94;
+        }
+
+        if (c.x + c.w / 2 > width + 40) {
+          c.x = width + 40 - c.w / 2;
+          c.vx *= -wallBounce;
+          c.vr *= 0.94;
+        }
+
+        if (face.found) {
+          const hitRadius = face.radius + Math.max(c.w, c.h) * 0.28;
+          const dx = c.x - face.x;
+          const dy = c.y - face.y;
+          const distSq = dx * dx + dy * dy;
+
+          if (distSq < hitRadius * hitRadius && c.hitCooldown <= 0) {
+            const dist = Math.max(1, Math.sqrt(distSq));
+            const nx = dx / dist;
+            const ny = dy / dist;
+            const relativeVX = c.vx - face.vx;
+            const relativeVY = c.vy - face.vy;
+            const impact = Math.max(4.2, Math.hypot(relativeVX, relativeVY));
+
+            c.x = face.x + nx * hitRadius;
+            c.y = face.y + ny * hitRadius;
+            c.vx += nx * impact * headBounce + face.vx * 0.42;
+            c.vy += ny * impact * headBounce + face.vy * 0.28 - 0.25;
+            c.vr += (nx * 0.12) + rand(-0.06, 0.06);
+            c.hitCooldown = 5;
+            spawnParticles(c.x, c.y, 10);
+          }
+        }
+
+        if (c.y - c.h / 2 > height + 120) {
+          cans.splice(i, 1);
+        }
+      }
+
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.vy += 0.18;
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life -= 1;
+
+        if (p.life <= 0) particles.splice(i, 1);
+      }
+    }
+
+    function drawHeadCollider() {
+      if (!face.found) return;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(face.x, face.y, face.radius, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(99,216,137,0.09)';
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(99,216,137,0.9)';
+      ctx.setLineDash([8, 8]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    function drawCan(c) {
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.rotate(c.rotation);
+
+      const size = c.w;
+
+      if (canImage.complete && canImage.naturalWidth > 0) {
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(canImage, -size / 2, -size / 2, size, size);
+      } else {
+        ctx.fillStyle = '#63d889';
+        ctx.fillRect(-size / 2, -size / 2, size, size);
+      }
+
+      ctx.restore();
+    }
+
+    function drawParticles() {
+      for (const p of particles) {
+        const alpha = clamp(p.life / p.maxLife, 0, 1);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(255, 210, 120, ${alpha * 0.75})`;
+        ctx.fill();
+      }
+    }
+
+    function render() {
+      ctx.clearRect(0, 0, width, height);
+      drawParticles();
+      for (const c of cans) drawCan(c);
+      drawHeadCollider();
+    }
+
+    async function loop() {
+      await detectFace();
+      updatePhysics();
+      render();
+      animationId = requestAnimationFrame(loop);
+    }
+
+    // ===== WEBSOCKET =====
+    const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
+const socket = new WebSocket(`${wsProtocol}//${location.host}`);
+
+    socket.onopen = () => {
+      console.log("WS CONNECTED");
+      setPill(wsStatus, true, 'WS připojeno');
+    };
+
+    socket.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      console.log("WS DATA:", data);
+
+      if (data.type === "kick_drop") {
+        spawnSausages(data.amount);
+      }
+    };
+
+    socket.onerror = (err) => {
+      console.error("WS ERROR:", err);
+      setPill(wsStatus, false, 'WS chyba');
+    };
+
+    socket.onclose = () => {
+      console.log("WS CLOSED");
+      setPill(wsStatus, false, 'WS odpojeno');
+    };
+
+    startBtn.addEventListener('click', startCamera);
+    spawnBtn.addEventListener('click', () => spawnSausages(20));
+
+    window.addEventListener('mousemove', (e) => {
+      if (!debugMouse) return;
+
+      const prevX = face.x;
+      const prevY = face.y;
+
+      face.x = e.clientX;
+      face.y = e.clientY;
+      face.vx = face.x - prevX;
+      face.vy = face.y - prevY;
+      face.found = true;
+      setPill(faceStatus, true, 'Myš track aktivní');
+    });
+
+    toggleUiBtn.addEventListener('click', () => {
+      showUi = !showUi;
+      document.body.classList.toggle('hide-ui', !showUi);
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key.toLowerCase() === 'd') spawnSausages(20);
+
+      if (e.key.toLowerCase() === 'h') {
+        showUi = !showUi;
+        document.body.classList.toggle('hide-ui', !showUi);
+      }
+
+      if (e.key.toLowerCase() === 'm') {
+        debugMouse = !debugMouse;
+
+        if (debugMouse) {
+          face.found = true;
+          setPill(faceStatus, true, 'Myš track aktivní');
+        } else {
+          setPill(faceStatus, false, 'Čekám na kameru');
+        }
+      }
+    });
+
+    if (!animationId) loop();
+
+    setTimeout(() => spawnSausages(8), 1200);
+    setPill(faceStatus, true, 'Myš track aktivní');
+  </script>
+</body>
+</html>
+
+
