@@ -10,8 +10,8 @@ app.use(express.json());
 const PORT = process.env.PORT || 3000;
 
 // ===== ENV =====
-const CLIENT_ID = process.env.01KM0PBAQJ7S1E9DXG6JT1TVH6;
-const CLIENT_SECRET = process.env.06fcf29388f82bb33ad6306cb9ad253c2e9aa306b37061bf5a459d84de5b0527;
+const CLIENT_ID = process.env.KICK_CLIENT_ID;
+const CLIENT_SECRET = process.env.KICK_CLIENT_SECRET;
 const REDIRECT_URI = process.env.KICK_REDIRECT_URI;
 
 // ===== PKCE =====
